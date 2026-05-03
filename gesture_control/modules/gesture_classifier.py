@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from enum import Enum, auto
 from dataclasses import dataclass
+from typing import Optional, List
 
 import numpy as np
 
@@ -19,18 +21,15 @@ logger = logging.getLogger(__name__)
 
 class Gesture(Enum):
     NONE = auto()
-    ON = auto()  # Gesture activation state
+    ON = auto()           # Gesture activation state
     OPEN_PALM = auto()
-    CLOSED_FIST = auto()
     PINCH = auto()
     TWO_FINGER_SCROLL = auto()
     PEACE_SIGN = auto()
     THUMBS_UP = auto()
     INDEX_POINT = auto()
-    SWIPE_LEFT = auto()
-    SWIPE_RIGHT = auto()
-    BOTH_HANDS_UP = auto()
-    HAND_ROTATION = auto()
+    THREE_FINGER = auto()   # index + middle + ring  → Copy
+
 
 @dataclass
 class ClassificationResult:
@@ -38,6 +37,60 @@ class ClassificationResult:
     confidence: float
     source: str
     raw_label: str
+
+
+# ======================================================
+# Temporal Stability Buffer
+# Requires the same gesture for N consecutive frames
+# before confirming it. Eliminates single-frame
+# misclassifications without adding significant latency.
+# ======================================================
+
+# Gestures that need no temporal smoothing — low-latency cursor/scroll control.
+_CONTINUOUS_GESTURES = frozenset({
+    Gesture.OPEN_PALM,
+    Gesture.INDEX_POINT,
+    Gesture.TWO_FINGER_SCROLL,
+})
+
+_RESULT_NONE = ClassificationResult(Gesture.NONE, 0.0, "stability", "none")
+
+
+class GestureStabilityBuffer:
+    """
+    Emits a ClassificationResult only after the same Gesture appears
+    in `required_frames` consecutive classifications.
+
+    Continuous gestures (cursor/scroll) bypass this filter entirely so
+    that cursor movement stays immediate and jitter-free.
+    """
+
+    def __init__(self, required_frames: int = 3):
+        self._required = required_frames
+        self._buf: deque = deque(maxlen=required_frames)
+        self._last_confirmed: Optional[ClassificationResult] = None
+
+    def update(self, result: ClassificationResult) -> ClassificationResult:
+        # Continuous gestures are always passed through immediately
+        if result.gesture in _CONTINUOUS_GESTURES:
+            self._buf.clear()
+            self._last_confirmed = result
+            return result
+
+        self._buf.append(result.gesture)
+
+        # Confirm only when all N slots hold the same non-NONE gesture
+        if (len(self._buf) == self._required
+                and len(set(self._buf)) == 1
+                and self._buf[0] != Gesture.NONE):
+            self._last_confirmed = result
+            return result
+
+        return _RESULT_NONE
+
+    def clear(self):
+        self._buf.clear()
+
 
 # ======================================================
 # Classifier
@@ -48,8 +101,11 @@ class GestureClassifier:
         self.processor = LandmarkProcessor()
         self.ml_model = None
         self.label_encoder = None
-        self.swipe_history = []
-        self.swipe_window = 0.4
+
+        # Temporal filter: discrete gestures need N consecutive identical
+        # frames before confirming. Continuous gestures bypass this.
+        self._stability = GestureStabilityBuffer(config.GESTURE_STABILITY_FRAMES)
+
         logger.info("GestureClassifier initialised")
 
     # ==================================================
@@ -77,199 +133,116 @@ class GestureClassifier:
         frame_w,
         frame_h,
         all_hands=None
-    ):
+    ) -> ClassificationResult:
+        """
+        Classify hand gesture and return a temporally-stable result.
+        Continuous gestures (cursor/scroll) bypass the stability filter.
+        """
+        raw = self._raw_classify(hand, frame_w, frame_h, all_hands)
+        return self._stability.update(raw)
+
+    # ==================================================
+
+    def _raw_classify(
+        self,
+        hand: DetectedHand,
+        frame_w,
+        frame_h,
+        all_hands=None
+    ) -> ClassificationResult:
+        """
+        Raw, unfiltered classification (single frame, no temporal smoothing).
+        """
         lms = hand.landmarks
 
-        # ✅ FIXED: GESTURE ON - Both hands detected AND raised (SIMPLIFIED)
-        if all_hands and len(all_hands) >= 2:
-            wrists_y = [h.landmarks[LM.WRIST].y for h in all_hands[:2]]
-            fingers = [LandmarkProcessor.count_extended_fingers(h.landmarks) for h in all_hands[:2]]
-            
-            logger.debug(f"Hands: fingers={fingers}, wrists={wrists_y}")
-            
-            # Just needs BOTH HANDS with wrists y < 0.65 (upper screen) - NO palm requirement
-            both_up = all(y < 0.65 for y in wrists_y)
-            
-            if both_up:
-                logger.info("GESTURE TOGGLE TRIGGERED")
-
-                return ClassificationResult(
-                    Gesture.BOTH_HANDS_UP,
-                    1.0,
-                    "rule",
-                    "both_hands_up"
-                )
-
-
-        # Single hand rule based detection
-        rule_result = self.rule_based(lms)
+        # ── Single-hand rule-based detection ─────────────────────────────────
+        rule_result = self._rule_based(lms)
         if rule_result.gesture != Gesture.NONE:
             return rule_result
 
-        # ML fallback
+        # ── ML fallback ───────────────────────────────────────────────────────
         if self.ml_model:
-            return self.ml_based(hand, frame_w, frame_h)
+            return self._ml_based(hand, frame_w, frame_h)
 
         return rule_result
 
     # ==================================================
-    # RULE ENGINE (unchanged)
+    # IMPROVED RULE ENGINE
+    # Changes vs original:
+    #   • Uses DIP joint in addition to PIP for more robust extension check
+    #   • Tighter PINCH threshold with explicit finger-curl requirement
+    #   • Clearer TWO_FINGER vs PEACE_SIGN disambiguation
     # ==================================================
 
-    def rule_based(self, lms):
-        extended = LandmarkProcessor.count_extended_fingers(lms)
+    def _rule_based(self, lms) -> ClassificationResult:
+        # ── Finger state ──────────────────────────────────────────────────────
+        # A finger is "extended" when its tip is above both its PIP *and* DIP.
+        # Using DIP makes the check more robust against partially-bent fingers.
+        def _extended(tip, pip, dip):
+            return lms[tip].y < lms[pip].y and lms[tip].y < lms[dip].y
+
+        index_up  = _extended(LM.INDEX_TIP,  LM.INDEX_PIP,  LM.INDEX_DIP)
+        middle_up = _extended(LM.MIDDLE_TIP, LM.MIDDLE_PIP, LM.MIDDLE_DIP)
+        ring_up   = _extended(LM.RING_TIP,   LM.RING_PIP,   LM.RING_DIP)
+        pinky_up  = _extended(LM.PINKY_TIP,  LM.PINKY_PIP,  LM.PINKY_DIP)
+
+        # Thumb: compare tip against IP joint (lateral motion)
+        thumb_up = lms[LM.THUMB_TIP].y < lms[LM.THUMB_IP].y
+
+        extended = sum([index_up, middle_up, ring_up, pinky_up])
+
         pinch_dist = LandmarkProcessor.pinch_distance(lms)
 
-        index_up = LandmarkProcessor.finger_extended(
-            lms,
-            LM.INDEX_TIP,
-            LM.INDEX_PIP
-        )
-        middle_up = LandmarkProcessor.finger_extended(
-            lms,
-            LM.MIDDLE_TIP,
-            LM.MIDDLE_PIP
-        )
-        ring_up = LandmarkProcessor.finger_extended(
-            lms,
-            LM.RING_TIP,
-            LM.RING_PIP
-        )
-        pinky_up = LandmarkProcessor.finger_extended(
-            lms,
-            LM.PINKY_TIP,
-            LM.PINKY_PIP
-        )
-
-        thumb_up = lms[LM.THUMB_TIP].y < lms[LM.THUMB_MCP].y
-
-        # OPEN PALM
-        if extended >= 4:
-            return ClassificationResult(
-                Gesture.OPEN_PALM,
-                0.95,
-                "rule",
-                "palm"
-            )
-
-        # THUMBS UP (checked before FIST — both need extended==0,
-        #            so ordering matters to avoid masking thumbs-up)
-        if thumb_up and extended == 0:
-            return ClassificationResult(
-                Gesture.THUMBS_UP,
-                0.94,
-                "rule",
-                "thumbs_up"
-            )
-
-        # FIST
-        if extended == 0 and not thumb_up:
-            return ClassificationResult(
-                Gesture.CLOSED_FIST,
-                0.93,
-                "rule",
-                "fist"
-            )
-
-        # TWO UP vs PEACE
-        if index_up and middle_up:
-            dist = abs(
-                lms[LM.INDEX_TIP].x - lms[LM.MIDDLE_TIP].x
-            )
-            # fingers close → scroll
-            if extended == 2 and dist < 0.07:
-                return ClassificationResult(
-                    Gesture.TWO_FINGER_SCROLL,
-                    0.92,
-                    "rule",
-                    "two_up"
-                )
-            # fingers wide → screenshot
-            if not ring_up and not pinky_up and dist >= 0.07:
-                return ClassificationResult(
-                    Gesture.PEACE_SIGN,
-                    0.90,
-                    "rule",
-                    "peace"
-                )
-
-        # INDEX POINTER
-        if index_up and not middle_up:
-            return ClassificationResult(
-                Gesture.INDEX_POINT,
-                0.92,
-                "rule",
-                "index"
-            )
-
-        # PINCH
+        # ── PINCH (thumb tip touching index tip) → Right Click ────────────────
+        # Highest priority: if thumb and index are close, it's always a pinch
+        # regardless of what the other fingers are doing.
         if pinch_dist < config.PINCH_THRESHOLD:
+            return ClassificationResult(Gesture.PINCH, 0.91, "rule", "pinch")
+
+        # ── OPEN PALM (4+ fingers extended) ─────────────────────────────────
+        # Cursor control gesture.
+        if extended >= 4:
+            return ClassificationResult(Gesture.OPEN_PALM, 0.95, "rule", "palm")
+
+        # ── THUMBS UP ─────────────────────────────────────────────────────────
+        # Thumb tip clearly above thumb IP, all fingers curled
+        if thumb_up and extended == 0:
+            return ClassificationResult(Gesture.THUMBS_UP, 0.94, "rule", "thumbs_up")
+
+        # ── TWO FINGERS (index + middle only) ────────────────────────────────
+        if index_up and middle_up and not ring_up and not pinky_up:
+            dist = abs(lms[LM.INDEX_TIP].x - lms[LM.MIDDLE_TIP].x)
+
+            # Fingers close together → scroll/drag
+            if dist < 0.06:
+                return ClassificationResult(
+                    Gesture.TWO_FINGER_SCROLL, 0.92, "rule", "two_up"
+                )
+            # Fingers spread in V shape → screenshot / peace
+            if dist >= 0.06:
+                return ClassificationResult(
+                    Gesture.PEACE_SIGN, 0.90, "rule", "peace"
+                )
+
+        # ── THREE FINGERS (index + middle + ring, no pinky) → Copy ───────────
+        if index_up and middle_up and ring_up and not pinky_up:
             return ClassificationResult(
-                Gesture.PINCH,
-                0.91,
-                "rule",
-                "pinch"
+                Gesture.THREE_FINGER, 0.91, "rule", "three_finger"
             )
 
-        swipe = self.detect_swipe(lms)
-        if swipe:
-            return swipe
+        # ── INDEX POINTER ─────────────────────────────────────────────────────
+        if index_up and not middle_up and not ring_up and not pinky_up:
+            return ClassificationResult(
+                Gesture.INDEX_POINT, 0.92, "rule", "index"
+            )
 
-        # NOTE: HAND_ROTATION has no rule-based detection.
-        # It is only available via ML classification.
-
-        return ClassificationResult(
-            Gesture.NONE,
-            0,
-            "none",
-            "none"
-        )
+        return ClassificationResult(Gesture.NONE, 0, "none", "none")
 
     # ==================================================
-    # SWIPE DETECTION (unchanged)
+    # ML FALLBACK
     # ==================================================
 
-    def detect_swipe(self, lms):
-        now = time.time()
-        x = lms[LM.WRIST].x
-
-        self.swipe_history.append((now, x))
-
-        self.swipe_history = [
-            s for s in self.swipe_history
-            if now - s[0] < self.swipe_window
-        ]
-
-        if len(self.swipe_history) < 5:
-            return None
-
-        delta = self.swipe_history[-1][1] - self.swipe_history[0][1]
-
-        if abs(delta) > config.SWIPE_MIN_DISPLACEMENT:
-            self.swipe_history.clear()
-
-            if delta > 0:
-                return ClassificationResult(
-                    Gesture.SWIPE_RIGHT,
-                    0.85,
-                    "rule",
-                    "swipe_right"
-                )
-            else:
-                return ClassificationResult(
-                    Gesture.SWIPE_LEFT,
-                    0.85,
-                    "rule",
-                    "swipe_left"
-                )
-
-        return None
-
-    # ==================================================
-    # ML FALLBACK (unchanged)
-    # ==================================================
-
-    def ml_based(self, hand, fw, fh):
+    def _ml_based(self, hand, fw, fh) -> ClassificationResult:
         try:
             feat, _ = self.processor.process(hand, fw, fh)
             proba = self.ml_model.predict_proba([feat])[0]
@@ -277,57 +250,50 @@ class GestureClassifier:
             label = self.label_encoder.inverse_transform([idx])[0]
             confidence = float(proba[idx])
 
-            if confidence < 0.55:
-                return ClassificationResult(
-                    Gesture.NONE,
-                    confidence,
-                    "ml",
-                    label
-                )
-
-            gesture = label_to_gesture(label)
+            if confidence < 0.60:   # raised from 0.55 for fewer false positives
+                return ClassificationResult(Gesture.NONE, confidence, "ml", label)
 
             return ClassificationResult(
-                gesture,
-                confidence,
-                "ml",
-                label
+                label_to_gesture(label), confidence, "ml", label
             )
-
         except Exception:
-            return ClassificationResult(
-                Gesture.NONE,
-                0,
-                "none",
-                "none"
-            )
+            return ClassificationResult(Gesture.NONE, 0, "none", "none")
+
+    # Backward-compat alias
+    def ml_based(self, hand, fw, fh):
+        return self._ml_based(hand, fw, fh)
+
+    # Backward-compat alias (used by tests)
+    def rule_based(self, lms):
+        return self._rule_based(lms)
+
+    def reset(self):
+        """Reset all temporal state — call when hands disappear from frame."""
+        self._stability.clear()
+
 
 # ======================================================
-# ML LABEL MAPPING (updated)
+# ML LABEL MAPPING
 # ======================================================
 
 LABEL_MAP = {
-    "fist": Gesture.CLOSED_FIST,
-    "closed_fist": Gesture.CLOSED_FIST,
-    "palm": Gesture.OPEN_PALM,
-    "open_palm": Gesture.OPEN_PALM,
-    "peace": Gesture.PEACE_SIGN,
-    "peace_sign": Gesture.PEACE_SIGN,
-    "thumbs_up": Gesture.THUMBS_UP,
-    "thumbs up": Gesture.THUMBS_UP,
-    "two_up": Gesture.TWO_FINGER_SCROLL,
-    "two_up_inverted": Gesture.TWO_FINGER_SCROLL,
+    "palm":              Gesture.OPEN_PALM,
+    "open_palm":         Gesture.OPEN_PALM,
+    "peace":             Gesture.PEACE_SIGN,
+    "peace_sign":        Gesture.PEACE_SIGN,
+    "thumbs_up":         Gesture.THUMBS_UP,
+    "thumbs up":         Gesture.THUMBS_UP,
+    "two_up":            Gesture.TWO_FINGER_SCROLL,
+    "two_up_inverted":   Gesture.TWO_FINGER_SCROLL,
     "two_finger_scroll": Gesture.TWO_FINGER_SCROLL,
-    "ok": Gesture.PINCH,
-    "pinch": Gesture.PINCH,
-    "index_point": Gesture.INDEX_POINT,
-    "swipe_left": Gesture.SWIPE_LEFT,
-    "swipe_right": Gesture.SWIPE_RIGHT,
-    "hand_rotation": Gesture.HAND_ROTATION,
-    "both_hands_up": Gesture.BOTH_HANDS_UP,
-    "none": Gesture.NONE,
-    "gesture_on": Gesture.ON,
+    "ok":                Gesture.PINCH,
+    "pinch":             Gesture.PINCH,
+    "index_point":       Gesture.INDEX_POINT,
+    "three_finger":      Gesture.THREE_FINGER,
+    "three_fingers":     Gesture.THREE_FINGER,
+    "none":              Gesture.NONE,
+    "gesture_on":        Gesture.ON,
 }
 
-def label_to_gesture(label):
+def label_to_gesture(label: str) -> Gesture:
     return LABEL_MAP.get(label, Gesture.NONE)

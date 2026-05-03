@@ -55,17 +55,11 @@ class CommandExecutor:
         # Cooldown tracking
         self._last_gesture_time: dict[Gesture, float] = {}
 
-        # Volume rotation state
-        self._prev_rotation_angle: Optional[float] = None
-
         # Cursor mode state
         self._cursor_active = False
 
         # Drag/select state (two-finger gesture)
         self._drag_active = False
-
-        # Toggle debounce: fires once per BOTH_HANDS_UP gesture session
-        self._toggle_handled = False
 
         logger.info("CommandExecutor ready: screen=%dx%d", screen_w, screen_h)
 
@@ -85,19 +79,6 @@ class CommandExecutor:
         g = result.gesture
         now = time.monotonic()
 
-        # ── Mode toggle (always available) ────────────────────────────────────
-        if g == Gesture.BOTH_HANDS_UP:
-            if not self._toggle_handled:
-                self._cursor_active = not self._cursor_active
-                self._mode = GestureMode.ACTIVE if self._cursor_active else GestureMode.INACTIVE
-                self._mapper.reset()
-                self._toggle_handled = True
-                logger.info("Gesture mode: %s", self._mode)
-            return f"Mode: {'ON' if self._cursor_active else 'OFF'}"
-
-        # Reset toggle flag when hands are lowered (gesture changes)
-        self._toggle_handled = False
-
         if not self._cursor_active:
             return "Gesture control OFF"
 
@@ -107,8 +88,7 @@ class CommandExecutor:
                 pag.mouseUp()
                 self._drag_active = False
                 logger.debug("Drag released")
-        if g != Gesture.HAND_ROTATION:
-            self._prev_rotation_angle = None
+
 
         # ── Check cooldown (skip for continuous gestures with 0.0 cooldown)
         cooldown = self._cooldown_for(g)
@@ -124,11 +104,6 @@ class CommandExecutor:
         if g == Gesture.OPEN_PALM or g == Gesture.INDEX_POINT:
             return self._move_cursor(lms, frame_w, frame_h, g)
 
-        elif g == Gesture.CLOSED_FIST:
-            pag.click()
-            logger.debug("Left click")
-            return "Left click"
-
         elif g == Gesture.PINCH:
             pag.rightClick()
             logger.debug("Right click")
@@ -137,17 +112,6 @@ class CommandExecutor:
         elif g == Gesture.TWO_FINGER_SCROLL:
             return self._drag_select(lms, frame_w, frame_h)
 
-        elif g == Gesture.HAND_ROTATION:
-            return self._adjust_volume(lms)
-
-        elif g == Gesture.SWIPE_LEFT:
-            pag.hotkey("alt", "left")
-            return "Browser ← Back"
-
-        elif g == Gesture.SWIPE_RIGHT:
-            pag.hotkey("alt", "right")
-            return "Browser → Forward"
-
         elif g == Gesture.THUMBS_UP:
             pag.press("space")  # play/pause in most media players
             return "Play / Pause"
@@ -155,6 +119,11 @@ class CommandExecutor:
         elif g == Gesture.PEACE_SIGN:
             self._take_screenshot()
             return "Screenshot saved"
+
+        elif g == Gesture.THREE_FINGER:
+            pag.hotkey("ctrl", "c")
+            logger.debug("Copy (Ctrl+C)")
+            return "Copy (Ctrl+C)"
 
         return "Idle"
 
@@ -188,32 +157,6 @@ class CommandExecutor:
         pag.moveTo(screen_x, screen_y, _pause=False)
         return f"Selecting ({screen_x}, {screen_y})"
 
-    def _adjust_volume(self, lms) -> str:
-        """Adjust system volume based on hand rotation angle delta."""
-        angle = LandmarkProcessor.hand_rotation_angle(lms)
-
-        if self._prev_rotation_angle is None:
-            self._prev_rotation_angle = angle
-            return "Volume start"
-
-        delta = angle - self._prev_rotation_angle
-        self._prev_rotation_angle = angle
-
-        if abs(delta) < 1.5:   # dead zone
-            return "Volume idle"
-
-        steps = int(abs(delta) * config.VOLUME_SENSITIVITY / 10)
-        steps = max(1, min(steps, 5))
-
-        if delta > 0:
-            for _ in range(steps):
-                pag.press("volumeup")
-            return f"Volume ↑ +{steps}"
-        else:
-            for _ in range(steps):
-                pag.press("volumedown")
-            return f"Volume ↓ -{steps}"
-
     def _take_screenshot(self):
         import datetime, os
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -229,11 +172,10 @@ class CommandExecutor:
 
     @staticmethod
     def _cooldown_for(g: Gesture) -> float:
-        if g in (Gesture.SWIPE_LEFT, Gesture.SWIPE_RIGHT):
-            return config.SWIPE_COOLDOWN
         if g == Gesture.PEACE_SIGN:
             return config.SCREENSHOT_COOLDOWN
-        if g in (Gesture.OPEN_PALM, Gesture.INDEX_POINT, Gesture.TWO_FINGER_SCROLL):
+        if g in (Gesture.OPEN_PALM, Gesture.INDEX_POINT,
+                  Gesture.TWO_FINGER_SCROLL):
             return 0.0   # continuous gestures — no cooldown
         return config.GESTURE_COOLDOWN
 
@@ -247,12 +189,16 @@ class CommandExecutor:
 
     def toggle(self):
         """Toggle gesture control on/off externally (e.g. from keyboard)."""
-        # Release drag if active before toggling off
+        self.reset()
+        self._cursor_active = not self._cursor_active
+        self._mode = GestureMode.ACTIVE if self._cursor_active else GestureMode.INACTIVE
+        logger.info("Gesture mode toggled: %s", self._mode)
+
+    def reset(self):
+        """Reset all hardware and software state. Release mouse buttons."""
         if self._drag_active:
             pag.mouseUp()
             self._drag_active = False
-        self._cursor_active = not self._cursor_active
-        self._mode = GestureMode.ACTIVE if self._cursor_active else GestureMode.INACTIVE
+            logger.debug("Drag released on reset")
         self._mapper.reset()
-        self._prev_rotation_angle = None
-        logger.info("Gesture mode toggled: %s", self._mode)
+

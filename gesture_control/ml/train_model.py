@@ -194,9 +194,6 @@ def train():
         stratify=y_enc,
         random_state=config.ML_RANDOM_STATE,
     )
-    y_train_str = le.inverse_transform(y_train)
-    y_test_str  = le.inverse_transform(y_test)
-
     logger.info("Train: %d  Test: %d", len(y_train), len(y_test))
 
     models     = build_models()
